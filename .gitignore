@@ -1,0 +1,24 @@
+# Python environments
+.venv/
+myenv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# IDE folders
+.idea/
+.vscode/
+
+# Local configuration and secrets
+config.json
+.env
+
+# Vector databases and generated artifacts
+vector_db_dir/
+*.pdf
+
+# OS files
+Thumbs.db
+.DS_Store
