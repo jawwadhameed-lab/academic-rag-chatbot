@@ -59,7 +59,10 @@ try:
         config_data = json.load(config_file)
     GROQ_API_KEY = config_data["GROQ_API_KEY"]
 except (FileNotFoundError, KeyError, json.JSONDecodeError):
-    GROQ_API_KEY = st.secrets["GROQ_API_KEY"]
+    try:
+        GROQ_API_KEY = st.secrets["GROQ_API_KEY"]
+    except Exception:
+        GROQ_API_KEY = ""
 
 os.environ["GROQ_API_KEY"] = GROQ_API_KEY
 
