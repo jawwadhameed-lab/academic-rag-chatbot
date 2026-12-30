@@ -19,6 +19,8 @@ from langchain_groq import ChatGroq
 from langchain.memory import ConversationBufferMemory, ConversationBufferWindowMemory
 from langchain.chains import ConversationalRetrievalChain
 from langchain.prompts import PromptTemplate
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain.schema import Document
 from fpdf import FPDF  # Using the original fpdf package
 from datetime import datetime
 
@@ -51,8 +53,14 @@ def remove_emojis(text):
 
 
 working_dir = os.path.dirname(os.path.realpath(__file__))
-config_data = json.load(open(f"{working_dir}/config.json"))
-GROQ_API_KEY = config_data["GROQ_API_KEY"]
+
+try:
+    with open(os.path.join(working_dir, "config.json"), "r", encoding="utf-8") as config_file:
+        config_data = json.load(config_file)
+    GROQ_API_KEY = config_data["GROQ_API_KEY"]
+except (FileNotFoundError, KeyError, json.JSONDecodeError):
+    GROQ_API_KEY = st.secrets["GROQ_API_KEY"]
+
 os.environ["GROQ_API_KEY"] = GROQ_API_KEY
 
 # FastAPI app and Pydantic model for API input
@@ -137,12 +145,39 @@ def contains_sensitive_topics(question):
 
 
 def setup_vectorstore():
-    persist_directory = f"{working_dir}/vector_db_dir"
+    persist_directory = os.path.join(working_dir, "vector_db_dir")
     embeddings = HuggingFaceEmbeddings()
-    vectorstore = Chroma(
-        persist_directory=persist_directory, embedding_function=embeddings
+
+    if not os.path.exists(persist_directory):
+        os.makedirs(persist_directory, exist_ok=True)
+
+    sqlite_file = os.path.join(persist_directory, "chroma.sqlite3")
+    if not os.path.exists(sqlite_file):
+        knowledge_file = os.path.join(working_dir, "data", "information.md")
+        if os.path.exists(knowledge_file):
+            with open(knowledge_file, "r", encoding="utf-8") as file:
+                knowledge_text = file.read()
+
+            document = Document(
+                page_content=knowledge_text,
+                metadata={"source": "data/information.md"},
+            )
+            splitter = RecursiveCharacterTextSplitter(
+                chunk_size=1000,
+                chunk_overlap=200,
+            )
+            chunks = splitter.split_documents([document])
+            vectorstore = Chroma.from_documents(
+                documents=chunks,
+                embedding=embeddings,
+                persist_directory=persist_directory,
+            )
+            return vectorstore
+
+    return Chroma(
+        persist_directory=persist_directory,
+        embedding_function=embeddings,
     )
-    return vectorstore
 
 
 def chat_chain(
