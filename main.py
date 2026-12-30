@@ -6,22 +6,24 @@
 # To run the project:
 # - Run streamlit: streamlit run main.py
 
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
-import uvicorn
 import os
 import json
 import re
 import streamlit as st
-from langchain_huggingface import HuggingFaceEmbeddings
+import hashlib
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+
 from langchain_chroma import Chroma
 from langchain_groq import ChatGroq
-from langchain.memory import ConversationBufferMemory, ConversationBufferWindowMemory
+from langchain.memory import ConversationBufferWindowMemory
 from langchain.chains import ConversationalRetrievalChain
 from langchain.prompts import PromptTemplate
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain.schema import Document
-from fpdf import FPDF  # Using the original fpdf package
+from langchain_core.embeddings import Embeddings
+from fpdf import FPDF
 from datetime import datetime
 
 
@@ -147,9 +149,29 @@ def contains_sensitive_topics(question):
     return any(keyword in question_lower for keyword in sensitive_keywords)
 
 
+class LocalHashEmbeddings(Embeddings):
+    def embed_documents(self, texts):
+        return [self._embed(text) for text in texts]
+
+    def embed_query(self, text):
+        return self._embed(text)
+
+    def _embed(self, text):
+        vector = [0.0] * 256
+        words = str(text).lower().split()
+        for word in words:
+            digest = hashlib.sha256(word.encode("utf-8")).digest()
+            for index in range(256):
+                vector[index] += digest[index % len(digest)] / 255.0
+        norm = sum(value * value for value in vector) ** 0.5
+        if norm:
+            vector = [value / norm for value in vector]
+        return vector
+
+
 def setup_vectorstore():
     persist_directory = os.path.join(working_dir, "vector_db_dir")
-    embeddings = HuggingFaceEmbeddings()
+    embeddings = LocalHashEmbeddings()
 
     if not os.path.exists(persist_directory):
         os.makedirs(persist_directory, exist_ok=True)
