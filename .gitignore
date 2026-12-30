@@ -18,6 +18,7 @@ config.json
 # Vector databases and generated artifacts
 vector_db_dir/
 *.pdf
+!data/*.pdf
 
 # OS files
 Thumbs.db

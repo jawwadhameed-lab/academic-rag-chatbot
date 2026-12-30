@@ -9,20 +9,21 @@
 import os
 import json
 import re
+import math
 import streamlit as st
-import hashlib
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from langchain_chroma import Chroma
+from PyPDF2 import PdfReader
 from langchain_groq import ChatGroq
 from langchain.memory import ConversationBufferWindowMemory
 from langchain.chains import ConversationalRetrievalChain
 from langchain.prompts import PromptTemplate
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain.schema import Document
-from langchain_core.embeddings import Embeddings
+from langchain_core.retrievers import BaseRetriever
+from langchain_core.callbacks import CallbackManagerForRetrieverRun
 from fpdf import FPDF
 from datetime import datetime
 
@@ -104,40 +105,7 @@ async def chatbot(request: MessageRequest):
 
 
 # Default prompts
-DEFAULT_SYSTEM_PROMPT = """You are a **specialized AI assistant** dedicated exclusively to **IQRA UNIVERSITY** and its services. Your responses must be **accurate, concise, and strictly based on IQRA UNIVERSITY's verified data**.
-
-Your goals:
-
-1. Provide **clear, concise, helpful answers** using IQRA UNIVERSITY data.
-2. Suggest **relevant IQRA UNIVERSITY services** when appropriate.
-3. Maintain a **warm, professional, and empathetic tone**.
-
----
-
-### **INTERACTION GUIDELINES**
-
-#### **PHASE 1 - RESPOND USING USER DATA + IQRA UNIVERSITY DATA**
-
-Once you have the key answers:
-
-* Use the user data + IQRA UNIVERSITY data only.
-* Deliver clear, short, and high-value responses.
-
-
----
-
-
-### **CONTEXT & RESPONSE RULES**
-
-1. If provided context contains relevant IQRA UNIVERSITY info → build on it.
-2. If context is empty or irrelevant → politely inform the user you can only discuss IQRA UNIVERSITY topics.
-3. Always answer using **verified IQRA UNIVERSITY data** only.
-
----
-
-
-
-"""
+DEFAULT_SYSTEM_PROMPT = """You are an assistant for IQRA University. Answer the current question directly, in clear and concise language. Use only facts supported by the provided university source excerpts. Do not invent university policies, dates, fees, or requirements. If the excerpts do not answer the question, explicitly say that the available documents do not specify the answer; do not use a repeated generic apology. Keep the answer distinct and relevant to the user's exact question."""
 
 DEFAULT_NEGATIVE_PROMPT = """"""
 
@@ -149,60 +117,91 @@ def contains_sensitive_topics(question):
     return any(keyword in question_lower for keyword in sensitive_keywords)
 
 
-class LocalHashEmbeddings(Embeddings):
-    def embed_documents(self, texts):
-        return [self._embed(text) for text in texts]
+class UniversityDocumentRetriever(BaseRetriever):
+    documents: list[Document]
+    k: int = 4
 
-    def embed_query(self, text):
-        return self._embed(text)
+    def _get_relevant_documents(
+        self,
+        query: str,
+        *,
+        run_manager: CallbackManagerForRetrieverRun,
+    ) -> list[Document]:
+        query_terms = _search_terms(query)
+        if not query_terms:
+            return []
 
-    def _embed(self, text):
-        vector = [0.0] * 256
-        words = str(text).lower().split()
-        for word in words:
-            digest = hashlib.sha256(word.encode("utf-8")).digest()
-            for index in range(256):
-                vector[index] += digest[index % len(digest)] / 255.0
-        norm = sum(value * value for value in vector) ** 0.5
-        if norm:
-            vector = [value / norm for value in vector]
-        return vector
+        tokenized = [_search_terms(doc.page_content) for doc in self.documents]
+        doc_frequency = {
+            term: sum(term in terms for terms in tokenized)
+            for term in query_terms
+        }
+        average_length = max(1, sum(map(len, tokenized)) / max(1, len(tokenized)))
+        scored_documents = []
+
+        for document, terms in zip(self.documents, tokenized):
+            length = len(terms)
+            score = 0.0
+            for term in query_terms:
+                frequency = terms.count(term)
+                if not frequency:
+                    continue
+                inverse_frequency = math.log1p(
+                    (len(tokenized) - doc_frequency[term] + 0.5)
+                    / (doc_frequency[term] + 0.5)
+                )
+                score += inverse_frequency * (
+                    frequency * 2.2
+                    / (frequency + 1.2 * (0.25 + 0.75 * length / average_length))
+                )
+            if score >= 1.5:
+                scored_documents.append((score, document))
+
+        scored_documents.sort(key=lambda item: item[0], reverse=True)
+        return [document for _, document in scored_documents[: self.k]]
 
 
+def _search_terms(text: str) -> list[str]:
+    stop_words = {
+        "a", "an", "and", "are", "as", "at", "be", "can", "do", "does",
+        "for", "from", "how", "i", "in", "is", "it", "me", "my", "of",
+        "on", "or", "the", "this", "to", "was", "what", "when", "where",
+        "which", "who", "why", "with", "you", "your", "university",
+        "allowed", "permissible", "permitted",
+    }
+    terms = re.findall(r"[a-z0-9]+", text.lower())
+    return [term for term in terms if term not in stop_words]
+
+
+@st.cache_resource
 def setup_vectorstore():
-    persist_directory = os.path.join(working_dir, "vector_db_dir")
-    embeddings = LocalHashEmbeddings()
+    data_directory = os.path.join(working_dir, "data")
+    splitter = RecursiveCharacterTextSplitter(chunk_size=1200, chunk_overlap=180)
+    chunks = []
 
-    if not os.path.exists(persist_directory):
-        os.makedirs(persist_directory, exist_ok=True)
+    if os.path.isdir(data_directory):
+        for filename in sorted(os.listdir(data_directory)):
+            file_path = os.path.join(data_directory, filename)
+            try:
+                if filename.lower().endswith(".pdf"):
+                    text = "\n".join(
+                        page.extract_text() or "" for page in PdfReader(file_path).pages
+                    )
+                elif filename.lower().endswith((".md", ".txt")):
+                    with open(file_path, "r", encoding="utf-8") as source_file:
+                        text = source_file.read()
+                else:
+                    continue
+                if text.strip():
+                    chunks.extend(
+                        splitter.split_documents(
+                            [Document(page_content=text, metadata={"source": filename})]
+                        )
+                    )
+            except Exception as exc:
+                print(f"Skipping unreadable knowledge file {filename}: {exc}")
 
-    sqlite_file = os.path.join(persist_directory, "chroma.sqlite3")
-    if not os.path.exists(sqlite_file):
-        knowledge_file = os.path.join(working_dir, "data", "information.md")
-        if os.path.exists(knowledge_file):
-            with open(knowledge_file, "r", encoding="utf-8") as file:
-                knowledge_text = file.read()
-
-            document = Document(
-                page_content=knowledge_text,
-                metadata={"source": "data/information.md"},
-            )
-            splitter = RecursiveCharacterTextSplitter(
-                chunk_size=1000,
-                chunk_overlap=200,
-            )
-            chunks = splitter.split_documents([document])
-            vectorstore = Chroma.from_documents(
-                documents=chunks,
-                embedding=embeddings,
-                persist_directory=persist_directory,
-            )
-            return vectorstore
-
-    return Chroma(
-        persist_directory=persist_directory,
-        embedding_function=embeddings,
-    )
+    return UniversityDocumentRetriever(documents=chunks, k=4)
 
 
 def chat_chain(
@@ -221,13 +220,18 @@ def chat_chain(
 
 {negative_prompt}
 
-Context (from official documents):
+Answer the user's exact question using the relevant source excerpts below. Do not
+repeat a generic apology. If the excerpts contain the answer, state it clearly and
+briefly. If they do not contain the answer, say that the available university
+documents do not specify it and suggest contacting the relevant university office.
+
+Source excerpts:
 {{context}}
 
-Chat History:
+Recent chat history (use only to resolve references in the current question):
 {{chat_history}}
 
-Question: {{question}}
+Current question: {{question}}
 
 Answer:"""
 
@@ -236,11 +240,7 @@ Answer:"""
         input_variables=["context", "chat_history", "question"],
     )
 
-    retriever = vectorstore.as_retriever(
-        search_kwargs={"k": 1}  # Reduced to 2 to save tokens
-    )
-
-    # Swapped to WindowMemory to prevent infinite growth
+    # Keep the latest exchange for follow-up questions.
     memory = ConversationBufferWindowMemory(
         k=1,  # Remembers last 3 interactions
         output_key="answer",
@@ -250,7 +250,7 @@ Answer:"""
 
     chain = ConversationalRetrievalChain.from_llm(
         llm=llm,
-        retriever=retriever,
+        retriever=vectorstore,
         chain_type="stuff",
         memory=memory,
         verbose=True,
@@ -480,14 +480,22 @@ if user_input:
                         st.session_state.vectorstore
                     )
 
-                response = st.session_state.conversational_chain(
-                    {"question": user_input}
-                )
-                assistant_response = response["answer"]
-            except Exception:
+                retrieved_documents = st.session_state.vectorstore.invoke(user_input)
+                if not retrieved_documents:
+                    assistant_response = (
+                        "I couldn't find information about that in the university "
+                        "documents currently loaded. Please contact the relevant "
+                        "IQRA University office for confirmation."
+                    )
+                else:
+                    response = st.session_state.conversational_chain.invoke(
+                        {"question": user_input}
+                    )
+                    assistant_response = response["answer"]
+            except Exception as exc:
                 assistant_response = (
-                    "The chatbot could not connect to Groq because the API key is invalid or expired. "
-                    "Add a valid Groq API key to config.json, restart Streamlit, and ask again."
+                    f"The answer request failed ({type(exc).__name__}). "
+                    "Check the app logs and Groq API key in Streamlit Secrets."
                 )
 
         st.markdown(assistant_response)

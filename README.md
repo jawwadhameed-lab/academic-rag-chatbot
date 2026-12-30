@@ -277,6 +277,12 @@ College_RAG_Chatbot/
 
 ### Step 2: Run Vectorization Script
 
+Install the optional document-ingestion dependencies first:
+
+```bash
+pip install -r requirements-ingestion.txt
+```
+
 ```bash
 python vectorize_documents.py
 ```
