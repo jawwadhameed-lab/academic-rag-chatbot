@@ -154,7 +154,7 @@ class UniversityDocumentRetriever(BaseRetriever):
                     frequency * 2.2
                     / (frequency + 1.2 * (0.25 + 0.75 * length / average_length))
                 )
-            if score >= 1.5:
+            if score > 0:
                 scored_documents.append((score, document))
 
         scored_documents.sort(key=lambda item: item[0], reverse=True)
@@ -170,7 +170,12 @@ def _search_terms(text: str) -> list[str]:
         "allowed", "permissible", "permitted",
     }
     terms = re.findall(r"[a-z0-9]+", text.lower())
-    return [term for term in terms if term not in stop_words]
+    terms = [term for term in terms if term not in stop_words]
+    expanded = set(terms)
+    for term in terms:
+        if term in {"short", "shorts", "jeans", "trouser", "trousers", "clothes", "clothing", "attire", "dress"}:
+            expanded.update({"dress", "code", "policy", "attire", "appearance", "standards", "clothing"})
+    return sorted(expanded)
 
 
 @st.cache_resource
@@ -192,6 +197,8 @@ def setup_vectorstore():
                         text = source_file.read()
                 else:
                     continue
+                if not text.strip():
+                    text = os.path.splitext(filename)[0].replace("_", " ").replace("-", " ")
                 if text.strip():
                     chunks.extend(
                         splitter.split_documents(
